@@ -112,6 +112,29 @@ pub struct Event {
     /// A `DecisionNeeded` event that has been answered. FYI events are never
     /// "open", so this stays false for them.
     pub resolved: bool,
+    /// When it was resolved (ms), if it was: what a bridge's resolution cursor
+    /// reads ([`Bus::resolutions_since`]). `None` for events resolved before this
+    /// field existed, which a cursor therefore never reports.
+    pub resolved_at: Option<u64>,
+    /// Who resolved it, when known (a pane label, `operator:<name>`, or `None`
+    /// for atrium itself or an older caller of [`Bus::resolve`]).
+    pub resolved_by: Option<String>,
+    /// Set only on an event relayed in from another session by a bridge:
+    /// `<session>/<pane label>` where it was first published. `None` means the
+    /// event was published in this session. Only [`Bus::publish_relayed`] sets it.
+    pub origin: Option<String>,
+    /// How many bridges the event crossed to get here: 0 for a local event.
+    pub hop: u8,
+}
+
+/// Where a relayed event came from: what a bridge passes to
+/// [`Bus::publish_relayed`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Relay<'a> {
+    /// `<session>/<pane label>` where the event was first published.
+    pub origin: &'a str,
+    /// Bridges crossed to get here: at least 1.
+    pub hop: u8,
 }
 
 /// The shared bus: a bounded event ring plus per-subscriber topic interests.
@@ -284,6 +307,42 @@ impl Bus {
         fields: &[(String, String)],
         now_ms: u64,
     ) -> Result<Event, String> {
+        self.publish_inner(topic, kind, from, fields, None, now_ms)
+    }
+
+    /// Publish an event relayed in from another session: as [`publish`](Bus::publish),
+    /// plus where it came from (`origin`, `<session>/<pane label>`) and how many
+    /// bridges it crossed (`hop`, at least 1). The rate cap is keyed on `from`, so a
+    /// bridge that passes `from = "remote:<origin>"` gives each remote pane its own
+    /// budget instead of one shared by all remote traffic. The caller validates
+    /// `origin`; this only refuses an empty one and `hop == 0`.
+    pub fn publish_relayed(
+        &mut self,
+        topic: &str,
+        kind: Kind,
+        from: Option<&str>,
+        fields: &[(String, String)],
+        relay: Relay<'_>,
+        now_ms: u64,
+    ) -> Result<Event, String> {
+        if relay.origin.is_empty() {
+            return Err("a relayed event needs its origin".to_string());
+        }
+        if relay.hop == 0 {
+            return Err("a relayed event has crossed at least one bridge (hop >= 1)".to_string());
+        }
+        self.publish_inner(topic, kind, from, fields, Some(relay), now_ms)
+    }
+
+    fn publish_inner(
+        &mut self,
+        topic: &str,
+        kind: Kind,
+        from: Option<&str>,
+        fields: &[(String, String)],
+        relayed: Option<Relay<'_>>,
+        now_ms: u64,
+    ) -> Result<Event, String> {
         // Size cap first (before the rate/ring bookkeeping): an over-long payload
         // is a client bug the sender must fix, so it should consume neither a rate
         // slot nor a seq — same "rejected publish costs nothing" rule as the rate
@@ -311,6 +370,10 @@ impl Bus {
             ts_ms: now_ms,
             fields: fields.iter().cloned().collect(),
             resolved: false,
+            resolved_at: None,
+            resolved_by: None,
+            origin: relayed.map(|r| r.origin.to_string()),
+            hop: relayed.map_or(0, |r| r.hop),
         };
         self.events.push_back(event.clone());
         while self.events.len() > RING_CAP {
@@ -400,12 +463,42 @@ impl Bus {
     /// Mark a `DecisionNeeded` event resolved (answered); `true` if it existed and
     /// was open. Persists if backed by a file.
     pub fn resolve(&mut self, seq: u64) -> bool {
+        self.resolve_by(seq, None, None)
+    }
+
+    /// [`resolve`](Bus::resolve), recording who resolved it and when, so a
+    /// bridge reading [`resolutions_since`](Bus::resolutions_since) can tell a
+    /// resolution made here from one it relayed in itself (and not send that one
+    /// back). `now_ms` of `None` leaves the event out of the resolution cursor.
+    pub fn resolve_by(&mut self, seq: u64, by: Option<&str>, now_ms: Option<u64>) -> bool {
         let Some(e) = self.events.iter_mut().find(|e| e.seq == seq && !e.resolved) else {
             return false;
         };
         e.resolved = true;
+        e.resolved_at = now_ms;
+        e.resolved_by = by.map(str::to_string);
         self.persist();
         true
+    }
+
+    /// Decisions resolved strictly after `since_ms`, oldest resolution first: the
+    /// cursor a bridge uses to carry a resolution back to a decision's origin.
+    /// Only resolutions that recorded a time ([`resolve_by`](Bus::resolve_by) with
+    /// `Some(now)`) are reported.
+    pub fn resolutions_since(&self, since_ms: u64) -> Vec<&Event> {
+        let mut out: Vec<&Event> = self
+            .events
+            .iter()
+            .filter(|e| e.resolved_at.is_some_and(|t| t > since_ms))
+            .collect();
+        out.sort_by_key(|e| (e.resolved_at, e.seq));
+        out
+    }
+
+    /// The oldest seq still in the ring, if any. A reader whose cursor is below
+    /// `oldest - 1` has lost events to the ring bound ([`RING_CAP`]).
+    pub fn oldest_seq(&self) -> Option<u64> {
+        self.events.front().map(|e| e.seq)
     }
 
     /// The most recent `n` events (any topic), oldest-first: the unfiltered tail
@@ -555,7 +648,7 @@ pub fn event_to_value(e: &Event) -> Value {
         .iter()
         .map(|(f, v)| (f.clone(), Value::String(v.clone())))
         .collect();
-    Value::Object(vec![
+    let mut obj = vec![
         ("seq".to_string(), Value::Number(Number::Int(e.seq as i64))),
         ("topic".to_string(), Value::String(e.topic.clone())),
         (
@@ -569,7 +662,26 @@ pub fn event_to_value(e: &Event) -> Value {
         ("ts".to_string(), Value::Number(Number::Int(e.ts_ms as i64))),
         ("resolved".to_string(), Value::Bool(e.resolved)),
         ("fields".to_string(), Value::Object(fields)),
-    ])
+    ];
+    // Additive keys, written only when set, so a local, unresolved event keeps
+    // exactly the shape it always had (on the wire and in the ATRIUM_BUS file).
+    if let Some(t) = e.resolved_at {
+        obj.push((
+            "resolved_at".to_string(),
+            Value::Number(Number::Int(t as i64)),
+        ));
+    }
+    if let Some(by) = &e.resolved_by {
+        obj.push(("resolved_by".to_string(), Value::String(by.clone())));
+    }
+    if let Some(o) = &e.origin {
+        obj.push(("origin".to_string(), Value::String(o.clone())));
+        obj.push((
+            "hop".to_string(),
+            Value::Number(Number::Int(i64::from(e.hop))),
+        ));
+    }
+    Value::Object(obj)
 }
 
 /// Render a slice of events as a JSON array.
@@ -668,6 +780,27 @@ fn event_from_value(ev: &Value) -> Option<Event> {
             }
         }
     }
+    let resolved_at = ev
+        .get("resolved_at")
+        .and_then(Value::as_i64)
+        .map(|t| t.max(0) as u64);
+    let resolved_by = ev
+        .get("resolved_by")
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    let origin = ev
+        .get("origin")
+        .and_then(Value::as_str)
+        .filter(|o| !o.is_empty())
+        .map(str::to_string);
+    // A hop only means something on a relayed event; clamp a stored value to u8.
+    let hop = match origin {
+        Some(_) => ev
+            .get("hop")
+            .and_then(Value::as_i64)
+            .map_or(1, |h| h.clamp(1, i64::from(u8::MAX)) as u8),
+        None => 0,
+    };
     Some(Event {
         seq,
         topic,
@@ -676,6 +809,10 @@ fn event_from_value(ev: &Value) -> Option<Event> {
         ts_ms,
         fields,
         resolved,
+        resolved_at,
+        resolved_by,
+        origin,
+        hop,
     })
 }
 
@@ -1158,5 +1295,188 @@ mod tests {
         );
         // Soft-gate semantics still hold: --new creates.
         assert!(b.admit_topic("anything", true).is_ok());
+    }
+    // ---- relayed events and resolution cursor (W4 bridge) ------------------------
+
+    fn msg(v: &str) -> Vec<(String, String)> {
+        vec![("msg".to_string(), v.to_string())]
+    }
+
+    /// A local event keeps exactly the wire shape it always had: none of the
+    /// relay or resolution keys appear until they are set.
+    #[test]
+    fn a_local_event_has_no_relay_or_resolution_keys() {
+        let mut b = Bus::new();
+        let e = b.publish("t", Kind::Fyi, Some("a"), &msg("x"), 1).unwrap();
+        assert_eq!((e.origin.as_deref(), e.hop), (None, 0));
+        let v = event_to_value(&e);
+        for k in ["origin", "hop", "resolved_at", "resolved_by"] {
+            assert!(
+                v.get(k).is_none(),
+                "{k} must not be written for a local event"
+            );
+        }
+    }
+
+    /// Only a relayed publish carries origin and hop, and both round-trip
+    /// through the persisted snapshot.
+    #[test]
+    fn a_relayed_event_carries_origin_and_hop_and_survives_a_restart() {
+        let path = scratch("relayed");
+        {
+            let mut b = Bus::with_file(path.clone());
+            let e = b
+                .publish_relayed(
+                    "t",
+                    Kind::Fyi,
+                    Some("remote:build-a/dev_1"),
+                    &msg("x"),
+                    Relay {
+                        origin: "build-a/dev_1",
+                        hop: 1,
+                    },
+                    5,
+                )
+                .unwrap();
+            assert_eq!((e.origin.as_deref(), e.hop), (Some("build-a/dev_1"), 1));
+        }
+        let b = Bus::with_file(path.clone());
+        let e = b.tail(1)[0];
+        assert_eq!(e.origin.as_deref(), Some("build-a/dev_1"));
+        assert_eq!(e.hop, 1);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn a_relayed_publish_refuses_an_empty_origin_or_hop_zero() {
+        let mut b = Bus::new();
+        assert!(b
+            .publish_relayed(
+                "t",
+                Kind::Fyi,
+                None,
+                &msg("x"),
+                Relay { origin: "", hop: 1 },
+                1
+            )
+            .is_err());
+        assert!(b
+            .publish_relayed(
+                "t",
+                Kind::Fyi,
+                None,
+                &msg("x"),
+                Relay {
+                    origin: "s/p",
+                    hop: 0
+                },
+                1
+            )
+            .is_err());
+        assert!(b.tail(10).is_empty(), "a refused relay costs no seq");
+    }
+
+    /// Each remote pane has its own rate budget when the bridge keys `from` on
+    /// the origin: one chatty remote pane cannot starve another.
+    #[test]
+    fn relayed_events_are_rate_capped_per_remote_pane() {
+        let mut b = Bus::new();
+        for i in 0..RATE_MAX as u64 {
+            b.publish_relayed(
+                "t",
+                Kind::Fyi,
+                Some("remote:a/p1"),
+                &msg("x"),
+                Relay {
+                    origin: "a/p1",
+                    hop: 1,
+                },
+                i,
+            )
+            .unwrap();
+        }
+        assert!(b
+            .publish_relayed(
+                "t",
+                Kind::Fyi,
+                Some("remote:a/p1"),
+                &msg("x"),
+                Relay {
+                    origin: "a/p1",
+                    hop: 1
+                },
+                30
+            )
+            .is_err());
+        assert!(b
+            .publish_relayed(
+                "t",
+                Kind::Fyi,
+                Some("remote:a/p2"),
+                &msg("x"),
+                Relay {
+                    origin: "a/p2",
+                    hop: 1
+                },
+                30
+            )
+            .is_ok());
+    }
+
+    /// The resolution cursor reports only timed resolutions after the cursor,
+    /// in resolution order, with who resolved; the old `resolve` stays as it was.
+    #[test]
+    fn resolutions_since_is_a_cursor_over_timed_resolutions() {
+        let mut b = Bus::new();
+        let d1 = b
+            .publish("t", Kind::DecisionNeeded, Some("a"), &msg("1"), 1)
+            .unwrap()
+            .seq;
+        let d2 = b
+            .publish("t", Kind::DecisionNeeded, Some("a"), &msg("2"), 2)
+            .unwrap()
+            .seq;
+        let d3 = b
+            .publish("t", Kind::DecisionNeeded, Some("a"), &msg("3"), 3)
+            .unwrap()
+            .seq;
+        assert!(b.resolve_by(d2, Some("lead"), Some(100)));
+        assert!(b.resolve_by(d1, Some("operator:bridge"), Some(200)));
+        assert!(b.resolve(d3), "the untimed resolve still works");
+        let got: Vec<(u64, Option<&str>)> = b
+            .resolutions_since(0)
+            .iter()
+            .map(|e| (e.seq, e.resolved_by.as_deref()))
+            .collect();
+        assert_eq!(got, vec![(d2, Some("lead")), (d1, Some("operator:bridge"))]);
+        assert_eq!(b.resolutions_since(100).len(), 1, "the cursor is exclusive");
+        assert!(
+            !b.resolve_by(d2, Some("x"), Some(300)),
+            "an answered decision stays answered"
+        );
+        assert_eq!(b.resolutions_since(200).len(), 0);
+    }
+
+    #[test]
+    fn oldest_seq_tracks_the_ring_front() {
+        let mut b = Bus::new();
+        assert_eq!(b.oldest_seq(), None);
+        for i in 0..(RING_CAP as u64 + 3) {
+            b.publish("t", Kind::Fyi, None, &msg("x"), i).unwrap();
+        }
+        assert_eq!(b.oldest_seq(), Some(4), "the first three fell off the ring");
+    }
+
+    /// A snapshot written by an older abus (no new keys) loads unchanged, and a
+    /// hop stored without an origin is ignored rather than trusted.
+    #[test]
+    fn an_old_snapshot_loads_and_a_stray_hop_is_ignored() {
+        let text = r#"{"next_seq":2,"events":[
+            {"seq":1,"topic":"t","kind":"fyi","from":"a","ts":1,"resolved":false,"fields":{"msg":"old"}},
+            {"seq":2,"topic":"t","kind":"fyi","from":"a","ts":2,"resolved":false,"hop":5,"fields":{}}],"subs":{}}"#;
+        let b = parse_snapshot(text).expect("an old snapshot parses");
+        let t = b.tail(2);
+        assert_eq!((t[0].origin.as_deref(), t[0].hop), (None, 0));
+        assert_eq!((t[1].origin.as_deref(), t[1].hop), (None, 0));
     }
 }

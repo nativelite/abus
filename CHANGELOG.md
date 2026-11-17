@@ -7,6 +7,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- **Relayed events: `Bus::publish_relayed` and `Relay`, with `Event::origin`
+  and `Event::hop`.** A bridge between sessions publishes an event it carried in
+  with where it was first published (`<session>/<pane label>`) and how many
+  bridges it crossed (at least 1). Only `publish_relayed` sets them, so a plain
+  `publish` cannot pass itself off as remote. The rate cap is still keyed on
+  `from`, so a bridge that uses `from = "remote:<origin>"` gives each remote
+  pane its own budget.
+- **A resolution cursor: `Bus::resolve_by`, `Bus::resolutions_since`, and
+  `Event::resolved_at` / `Event::resolved_by`.** `resolve` flips a flag without
+  a new seq, so a reader following the feed by seq never saw an answer.
+  `resolve_by(seq, by, now)` records who answered and when;
+  `resolutions_since(ms)` returns the timed resolutions after a cursor, oldest
+  first. `resolve` is unchanged and records neither.
+- **`Bus::oldest_seq`**, so a reader can tell its cursor fell behind the ring.
+
+### Changed
+- **`Event` has four new public fields** (`resolved_at`, `resolved_by`,
+  `origin`, `hop`), so code that builds an `Event` with a struct literal must
+  set them. That is why this is 0.3.0.
+- **The JSON shape is additive.** `event_to_value` writes `resolved_at` and
+  `resolved_by` only when set, and `origin` with `hop` only on a relayed event,
+  so a local, unanswered event is byte-for-byte what it was. A snapshot written
+  by 0.2 loads unchanged; a stored `hop` without an `origin` is ignored.
+
 ## [0.2.1] - 2026-09-17
 
 ### Added
