@@ -214,6 +214,7 @@ impl Bus {
     /// * **Soft-gated** (no declaration): an existing topic is admitted; a novel
     ///   one needs `create`, else the error offers near-matches so a typo like
     ///   `review-gate` is steered back to `review` instead of forking the feed.
+    ///
     /// `*` (the firehose) is always admitted. Subscribers pass `create = true` so a
     /// soft-gate never blocks *listening* for a topic that doesn't exist yet — only
     /// publishing into the void needs the deliberate `--new`.
