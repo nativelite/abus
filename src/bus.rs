@@ -57,6 +57,15 @@ pub const RING_CAP: usize = 512;
 pub const RATE_MAX: usize = 20;
 /// The sliding window (ms) the rate cap counts publishes over.
 pub const RATE_WINDOW_MS: u64 = 10_000;
+/// A remote session's relay budget across all its panes, per [`RATE_WINDOW_MS`].
+/// The per-pane cap is keyed on a label the peer chooses, so a peer rotating
+/// labels would get a fresh budget each time; this one is keyed on the origin's
+/// session (the part before `/`) and holds whatever labels it uses.
+pub const RELAY_SESSION_RATE_MAX: usize = 3 * RATE_MAX;
+/// The most senders the rate books remember. A sender idle for a whole window
+/// is forgotten first; if every one is active, the least recently active gives
+/// way (its budget is then a new sender's, which a rotated name gets anyway).
+pub const RATE_KEYS_CAP: usize = 1024;
 
 /// Per-field value length cap (chars). A single field value longer than this is
 /// rejected: no one field (typically a prose `msg=`) may become a wall of text.
@@ -145,7 +154,9 @@ pub struct Bus {
     /// subscriber → the set of topics it pulls (may include [`TOPIC_ALL`]).
     subs: BTreeMap<String, BTreeSet<String>>,
     /// subscriber → recent publish timestamps, for the rolling rate cap.
-    rate: BTreeMap<String, VecDeque<u64>>,
+    rate: RateBook,
+    /// remote session → recent relay timestamps ([`RELAY_SESSION_RATE_MAX`]).
+    relay_rate: RateBook,
     path: Option<PathBuf>,
     /// When `Some`, the fleet **declared** a canonical topic vocabulary (fleet
     /// config `"topics": [...]`): publish/subscribe to a topic outside this set is
@@ -173,9 +184,12 @@ impl Bus {
     /// empty, or corrupt file simply starts empty; persistence is best-effort
     /// and never fatal.
     pub fn with_file(path: PathBuf) -> Self {
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
         let mut bus = std::fs::read_to_string(&path)
             .ok()
-            .and_then(|s| parse_snapshot(&s))
+            .and_then(|s| parse_snapshot(&s, now_ms))
             .unwrap_or_default();
         bus.path = Some(path);
         bus
@@ -314,7 +328,9 @@ impl Bus {
     /// plus where it came from (`origin`, `<session>/<pane label>`) and how many
     /// bridges it crossed (`hop`, at least 1). The rate cap is keyed on `from`, so a
     /// bridge that passes `from = "remote:<origin>"` gives each remote pane its own
-    /// budget instead of one shared by all remote traffic. The caller validates
+    /// budget instead of one shared by all remote traffic; and the origin's session
+    /// has one budget across all its panes ([`RELAY_SESSION_RATE_MAX`]), so a peer
+    /// cannot rotate labels for a fresh budget each. The caller validates
     /// `origin`; this only refuses an empty one and `hop == 0`.
     pub fn publish_relayed(
         &mut self,
@@ -349,14 +365,32 @@ impl Bus {
         // cap. Applies to everyone, operator included: readability is not a
         // function of who posted.
         check_size(fields)?;
+        // Both budgets are checked before either is spent: a refused publish
+        // costs no slot in either.
         if let Some(who) = from {
-            if !self.rate_admit(who, now_ms) {
+            if !self.rate.has_room(who, now_ms, RATE_MAX) {
                 return Err(format!(
                     "rate cap: {who:?} published more than {RATE_MAX} events in \
                      {}s; slow down (backpressure)",
                     RATE_WINDOW_MS / 1000
                 ));
             }
+        }
+        let session = relayed.map(|r| relay_session(r.origin));
+        if let Some(s) = session {
+            if !self.relay_rate.has_room(s, now_ms, RELAY_SESSION_RATE_MAX) {
+                return Err(format!(
+                    "rate cap: remote session {s:?} relayed more than \
+                     {RELAY_SESSION_RATE_MAX} events in {}s; slow down (backpressure)",
+                    RATE_WINDOW_MS / 1000
+                ));
+            }
+        }
+        if let Some(who) = from {
+            self.rate.record(who, now_ms);
+        }
+        if let Some(s) = session {
+            self.relay_rate.record(s, now_ms);
         }
         // Seqs are 1-based so the initial feed cursor `--since 0` fetches the
         // very first event (the filter is `seq > since`, exclusive).
@@ -381,22 +415,6 @@ impl Bus {
         }
         self.persist();
         Ok(event)
-    }
-
-    /// Roll the rate window for `who` forward to `now_ms` and admit one publish,
-    /// returning whether it fit under [`RATE_MAX`]. Only records the timestamp on
-    /// admission, so a rejected publish doesn't count against the window.
-    fn rate_admit(&mut self, who: &str, now_ms: u64) -> bool {
-        let win = self.rate.entry(who.to_string()).or_default();
-        let cutoff = now_ms.saturating_sub(RATE_WINDOW_MS);
-        while win.front().is_some_and(|&t| t < cutoff) {
-            win.pop_front();
-        }
-        if win.len() >= RATE_MAX {
-            return false;
-        }
-        win.push_back(now_ms);
-        true
     }
 
     /// Record `who`'s interest in `topics` (merged with any existing). Subscribe
@@ -481,15 +499,19 @@ impl Bus {
         true
     }
 
-    /// Decisions resolved strictly after `since_ms`, oldest resolution first: the
+    /// Decisions resolved at or after `since_ms`, oldest resolution first: the
     /// cursor a bridge uses to carry a resolution back to a decision's origin.
     /// Only resolutions that recorded a time ([`resolve_by`](Bus::resolve_by) with
     /// `Some(now)`) are reported.
+    ///
+    /// The cursor is **inclusive**: a second resolution can land in the same
+    /// millisecond after a read, and a strict cursor would skip it. A reader
+    /// keeps the seqs it has seen at its cursor's millisecond and drops them.
     pub fn resolutions_since(&self, since_ms: u64) -> Vec<&Event> {
         let mut out: Vec<&Event> = self
             .events
             .iter()
-            .filter(|e| e.resolved_at.is_some_and(|t| t > since_ms))
+            .filter(|e| e.resolved_at.is_some_and(|t| t >= since_ms))
             .collect();
         out.sort_by_key(|e| (e.resolved_at, e.seq));
         out
@@ -712,8 +734,9 @@ fn snapshot(bus: &Bus) -> String {
 }
 
 /// Parse a snapshot back into a bus (no file attached). `None` if the text is not
-/// a JSON object; individual malformed events/subs are skipped, not fatal.
-fn parse_snapshot(text: &str) -> Option<Bus> {
+/// a JSON object; individual malformed events/subs are skipped, not fatal. A
+/// stored resolution time is held to `now_ms` at the latest.
+fn parse_snapshot(text: &str, now_ms: u64) -> Option<Bus> {
     let v = json::parse(text).ok()?;
     let mut bus = Bus::default();
     if let Some(events) = v.get("events").and_then(Value::as_array) {
@@ -721,7 +744,7 @@ fn parse_snapshot(text: &str) -> Option<Bus> {
             // The caps a live publish enforces hold for a loaded file too. A
             // snapshot is a file, not a publish, and without this a hand-edited one
             // could carry any number of events of any size past both caps.
-            if let Some(e) = event_from_value(ev) {
+            if let Some(e) = event_from_value(ev, now_ms) {
                 let fields: Vec<(String, String)> = e
                     .fields
                     .iter()
@@ -764,8 +787,11 @@ fn parse_snapshot(text: &str) -> Option<Bus> {
     Some(bus)
 }
 
-/// Parse one event `Value`; `None` if it lacks the required shape.
-fn event_from_value(ev: &Value) -> Option<Event> {
+/// Parse one event `Value`; `None` if it lacks the required shape. Provenance
+/// read from a file is held to what a live event may carry: a `resolved_at`
+/// past `now_ms` is `now_ms` (a far-future one would pin a reader's cursor), and
+/// an invalid `origin` or `resolved_by` is dropped while the event is kept.
+fn event_from_value(ev: &Value, now_ms: u64) -> Option<Event> {
     let seq = ev.get("seq").and_then(Value::as_i64)?.max(0) as u64;
     let topic = ev.get("topic").and_then(Value::as_str)?.to_string();
     let kind = Kind::from_keyword(ev.get("kind").and_then(Value::as_str)?)?;
@@ -783,15 +809,16 @@ fn event_from_value(ev: &Value) -> Option<Event> {
     let resolved_at = ev
         .get("resolved_at")
         .and_then(Value::as_i64)
-        .map(|t| t.max(0) as u64);
+        .map(|t| (t.max(0) as u64).min(now_ms));
     let resolved_by = ev
         .get("resolved_by")
         .and_then(Value::as_str)
+        .filter(|b| plain(b, RESOLVER_MAX_CHARS))
         .map(str::to_string);
     let origin = ev
         .get("origin")
         .and_then(Value::as_str)
-        .filter(|o| !o.is_empty())
+        .filter(|o| valid_origin(o))
         .map(str::to_string);
     // A hop only means something on a relayed event; clamp a stored value to u8.
     let hop = match origin {
@@ -814,6 +841,111 @@ fn event_from_value(ev: &Value) -> Option<Event> {
         origin,
         hop,
     })
+}
+
+/// The longest `resolved_by` kept from a file: a pane label (a role, at most
+/// 64) or `operator:<name>`.
+const RESOLVER_MAX_CHARS: usize = 128;
+
+/// The session part of a relayed event's origin (`<session>/<pane label>`): the
+/// key of the per-session relay budget. An origin with no `/` is all session.
+fn relay_session(origin: &str) -> &str {
+    origin.split_once('/').map_or(origin, |(s, _)| s)
+}
+
+/// A relayed event's origin as a live relay must give it: `<session>/<label>`,
+/// the session 1 to 48 of `a-z 0-9 -` not starting or ending with `-`, the
+/// label 1 to 64 characters with no `/` and nothing [`plain`] refuses.
+fn valid_origin(origin: &str) -> bool {
+    let Some((session, label)) = origin.split_once('/') else {
+        return false;
+    };
+    (1..=48).contains(&session.len())
+        && session
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        && !session.starts_with('-')
+        && !session.ends_with('-')
+        && !label.contains('/')
+        && plain(label, 64)
+}
+
+/// A single-line value: non-empty, at most `max` characters, and nothing that
+/// can end a line, drive a terminal, or reorder or hide what a line shows
+/// (controls, the Unicode line/paragraph separators, bidi embeddings, overrides
+/// and isolates, zero-width characters).
+fn plain(s: &str, max: usize) -> bool {
+    !s.is_empty()
+        && s.chars().count() <= max
+        && !s.chars().any(|c| {
+            c.is_control()
+                || matches!(
+                    c,
+                    '\u{2028}'
+                        | '\u{2029}'
+                        | '\u{200B}'..='\u{200F}'
+                        | '\u{202A}'..='\u{202E}'
+                        | '\u{2060}'..='\u{2064}'
+                        | '\u{2066}'..='\u{2069}'
+                        | '\u{FEFF}'
+                )
+        })
+}
+
+/// Rolling publish windows per sender, bounded to [`RATE_KEYS_CAP`] senders.
+#[derive(Debug, Default)]
+struct RateBook {
+    windows: BTreeMap<String, VecDeque<u64>>,
+}
+
+impl RateBook {
+    /// Roll `key`'s window to `now_ms`: is there room for one more under `max`?
+    /// Spends nothing ([`RateBook::record`] does), so a refusal costs no slot.
+    fn has_room(&mut self, key: &str, now_ms: u64, max: usize) -> bool {
+        self.windows.get_mut(key).map_or(true, |w| {
+            roll(w, now_ms);
+            w.len() < max
+        })
+    }
+
+    /// Spend one slot of `key`'s window. A new sender with the book full first
+    /// forgets every idle sender, then, if all are active, the least recently
+    /// active one.
+    fn record(&mut self, key: &str, now_ms: u64) {
+        if !self.windows.contains_key(key) && self.windows.len() >= RATE_KEYS_CAP {
+            self.windows.retain(|_, w| {
+                roll(w, now_ms);
+                !w.is_empty()
+            });
+            if self.windows.len() >= RATE_KEYS_CAP {
+                let stalest = self
+                    .windows
+                    .iter()
+                    .min_by_key(|(_, w)| w.back().copied().unwrap_or(0))
+                    .map(|(k, _)| k.clone());
+                if let Some(k) = stalest {
+                    self.windows.remove(&k);
+                }
+            }
+        }
+        self.windows
+            .entry(key.to_string())
+            .or_default()
+            .push_back(now_ms);
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.windows.len()
+    }
+}
+
+/// Drop the timestamps that fell out of the window ending at `now_ms`.
+fn roll(w: &mut VecDeque<u64>, now_ms: u64) {
+    let cutoff = now_ms.saturating_sub(RATE_WINDOW_MS);
+    while w.front().is_some_and(|&t| t < cutoff) {
+        w.pop_front();
+    }
 }
 
 /// Write `contents` to `path` atomically (temp file + rename), so a reader never
@@ -1166,7 +1298,7 @@ mod tests {
         )
         .unwrap();
         let snap = snapshot(&b);
-        let restored = parse_snapshot(&snap).unwrap();
+        let restored = parse_snapshot(&snap, u64::MAX).unwrap();
         assert_eq!(restored.tail(10).len(), 2);
         assert_eq!(
             restored.next_seq, 2,
@@ -1449,12 +1581,17 @@ mod tests {
             .map(|e| (e.seq, e.resolved_by.as_deref()))
             .collect();
         assert_eq!(got, vec![(d2, Some("lead")), (d1, Some("operator:bridge"))]);
-        assert_eq!(b.resolutions_since(100).len(), 1, "the cursor is exclusive");
+        assert_eq!(
+            b.resolutions_since(100).len(),
+            2,
+            "the cursor is inclusive: the reader drops what it saw at its millisecond"
+        );
         assert!(
             !b.resolve_by(d2, Some("x"), Some(300)),
             "an answered decision stays answered"
         );
-        assert_eq!(b.resolutions_since(200).len(), 0);
+        assert_eq!(b.resolutions_since(200).len(), 1);
+        assert_eq!(b.resolutions_since(201).len(), 0);
     }
 
     #[test]
@@ -1474,9 +1611,142 @@ mod tests {
         let text = r#"{"next_seq":2,"events":[
             {"seq":1,"topic":"t","kind":"fyi","from":"a","ts":1,"resolved":false,"fields":{"msg":"old"}},
             {"seq":2,"topic":"t","kind":"fyi","from":"a","ts":2,"resolved":false,"hop":5,"fields":{}}],"subs":{}}"#;
-        let b = parse_snapshot(text).expect("an old snapshot parses");
+        let b = parse_snapshot(text, 1_000).expect("an old snapshot parses");
         let t = b.tail(2);
         assert_eq!((t[0].origin.as_deref(), t[0].hop), (None, 0));
         assert_eq!((t[1].origin.as_deref(), t[1].hop), (None, 0));
+    }
+
+    fn relay_from(b: &mut Bus, origin: &str, now: u64) -> Result<Event, String> {
+        b.publish_relayed(
+            "t",
+            Kind::Fyi,
+            Some(&format!("remote:{origin}")),
+            &msg("x"),
+            Relay { origin, hop: 1 },
+            now,
+        )
+    }
+
+    /// A peer that rotates its pane labels gets a fresh per-pane budget each
+    /// time, so a remote session also has one budget across all its panes;
+    /// another session is not touched by it.
+    #[test]
+    fn relayed_events_are_rate_capped_per_remote_session() {
+        let mut b = Bus::new();
+        for i in 0..RELAY_SESSION_RATE_MAX {
+            relay_from(&mut b, &format!("a/p{i}"), 10).unwrap();
+        }
+        let err = relay_from(&mut b, "a/fresh-label", 10).unwrap_err();
+        assert!(err.contains("rate cap") && err.contains("\"a\""), "{err}");
+        relay_from(&mut b, "b/p0", 10).expect("another session has its own budget");
+        relay_from(&mut b, "a/fresh-label", 10 + RATE_WINDOW_MS + 1)
+            .expect("the session's window rolls like a pane's");
+    }
+
+    /// A refused relay costs neither budget: a pane over its own cap does not
+    /// spend its session's.
+    #[test]
+    fn a_refused_relay_costs_no_rate_slot() {
+        let mut b = Bus::new();
+        for _ in 0..RATE_MAX {
+            relay_from(&mut b, "a/p1", 10).unwrap();
+        }
+        for _ in 0..5 {
+            assert!(relay_from(&mut b, "a/p1", 10).is_err());
+        }
+        for i in 0..(RELAY_SESSION_RATE_MAX - RATE_MAX) {
+            relay_from(&mut b, &format!("a/q{i}"), 10).unwrap();
+        }
+        assert!(relay_from(&mut b, "a/q-last", 10).is_err());
+    }
+
+    /// Every sender ever seen used to keep a rate entry forever; the books now
+    /// hold at most `RATE_KEYS_CAP` senders, idle ones first out.
+    #[test]
+    fn the_rate_books_stay_bounded() {
+        let mut b = Bus::new();
+        for i in 0..(RATE_KEYS_CAP as u64 + 50) {
+            b.publish("t", Kind::Fyi, Some(&format!("w{i}")), &msg("x"), i * 20)
+                .unwrap();
+        }
+        assert!(b.rate.len() <= RATE_KEYS_CAP, "{}", b.rate.len());
+        for i in 0..(RATE_KEYS_CAP as u64 + 50) {
+            relay_from(&mut b, &format!("s{i}/p"), 50_000 + i * 20).unwrap();
+        }
+        assert!(
+            b.relay_rate.len() <= RATE_KEYS_CAP,
+            "{}",
+            b.relay_rate.len()
+        );
+        // All active at once: the least recently active sender gives way (its
+        // budget is then a new sender's, which rotating a name gets anyway).
+        let mut b = Bus::new();
+        for i in 0..(RATE_KEYS_CAP + 10) {
+            b.publish("t", Kind::Fyi, Some(&format!("w{i}")), &msg("x"), 5)
+                .unwrap();
+        }
+        assert!(b.rate.len() <= RATE_KEYS_CAP);
+    }
+
+    /// Two resolutions in the same millisecond, one each side of a read: the
+    /// cursor is inclusive, so the second is not lost (a reader drops the seqs
+    /// it already saw at the cursor's millisecond).
+    #[test]
+    fn a_resolution_in_the_cursors_millisecond_is_not_lost() {
+        let mut b = Bus::new();
+        let d1 = b
+            .publish("t", Kind::DecisionNeeded, Some("a"), &msg("1"), 1)
+            .unwrap()
+            .seq;
+        let d2 = b
+            .publish("t", Kind::DecisionNeeded, Some("a"), &msg("2"), 2)
+            .unwrap()
+            .seq;
+        assert!(b.resolve_by(d1, Some("lead"), Some(500)));
+        let first: Vec<u64> = b.resolutions_since(0).iter().map(|e| e.seq).collect();
+        assert_eq!(first, vec![d1]);
+        assert!(b.resolve_by(d2, Some("lead"), Some(500)));
+        let next: Vec<u64> = b.resolutions_since(500).iter().map(|e| e.seq).collect();
+        assert_eq!(next, vec![d1, d2]);
+    }
+
+    /// A loaded `resolved_at` in the future is held to now, so a hostile file
+    /// cannot pin a reader's resolution cursor past every later answer.
+    #[test]
+    fn a_loaded_resolution_time_is_held_to_now() {
+        let text = r#"{"next_seq":1,"events":[
+            {"seq":1,"topic":"t","kind":"decision_needed","from":"a","ts":1,"resolved":true,
+             "resolved_at":9000000000000000,"resolved_by":"lead","fields":{}}],"subs":{}}"#;
+        let b = parse_snapshot(text, 1_000).unwrap();
+        assert_eq!(b.tail(1)[0].resolved_at, Some(1_000));
+    }
+
+    /// A loaded `origin` or `resolved_by` is held to what a live one may be: an
+    /// invalid value is dropped and the event kept.
+    #[test]
+    fn a_loaded_origin_or_resolver_is_validated() {
+        let text = "{\"next_seq\":6,\"events\":[
+            {\"seq\":1,\"topic\":\"t\",\"kind\":\"fyi\",\"ts\":1,\"origin\":\"build-a/dev_1\",\"hop\":2,\"fields\":{}},
+            {\"seq\":2,\"topic\":\"t\",\"kind\":\"fyi\",\"ts\":1,\"origin\":\"Build A/dev\",\"hop\":2,\"fields\":{}},
+            {\"seq\":3,\"topic\":\"t\",\"kind\":\"fyi\",\"ts\":1,\"origin\":\"a/b/c\",\"fields\":{}},
+            {\"seq\":4,\"topic\":\"t\",\"kind\":\"fyi\",\"ts\":1,\"origin\":\"a/\\u001b[2J\",\"fields\":{}},
+            {\"seq\":5,\"topic\":\"t\",\"kind\":\"decision_needed\",\"ts\":1,\"resolved\":true,
+             \"resolved_at\":5,\"resolved_by\":\"lead\\u202e\",\"fields\":{}},
+            {\"seq\":6,\"topic\":\"t\",\"kind\":\"decision_needed\",\"ts\":1,\"resolved\":true,
+             \"resolved_at\":5,\"resolved_by\":\"operator:bridge\",\"fields\":{}}],\"subs\":{}}";
+        let b = parse_snapshot(text, 1_000).unwrap();
+        let t = b.tail(6);
+        assert_eq!(t.len(), 6, "every event is kept");
+        assert_eq!(
+            (t[0].origin.as_deref(), t[0].hop),
+            (Some("build-a/dev_1"), 2)
+        );
+        for e in &t[1..4] {
+            assert_eq!((e.origin.as_deref(), e.hop), (None, 0), "seq {}", e.seq);
+        }
+        assert_eq!(t[4].resolved_by, None);
+        assert!(t[4].resolved, "the resolution itself stands");
+        assert_eq!(t[5].resolved_by.as_deref(), Some("operator:bridge"));
     }
 }

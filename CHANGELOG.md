@@ -15,12 +15,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `publish` cannot pass itself off as remote. The rate cap is still keyed on
   `from`, so a bridge that uses `from = "remote:<origin>"` gives each remote
   pane its own budget.
+- **A per-session relay budget, `RELAY_SESSION_RATE_MAX` (60 per 10 s).** The
+  per-pane cap is keyed on a label the remote peer chooses, so a peer rotating
+  labels got a fresh budget with each one. A relayed event now also spends a
+  budget keyed on its origin's session (the part before `/`). Both budgets are
+  checked before either is spent, so a refused publish costs no slot in either.
+- **The rate books are bounded, `RATE_KEYS_CAP` (1024 senders).** Every sender
+  ever seen kept an entry forever. A new sender with the books full forgets the
+  idle senders first, then, if every one is active, the least recently active
+  one (its budget becomes a new sender's, which a rotated name gets anyway).
 - **A resolution cursor: `Bus::resolve_by`, `Bus::resolutions_since`, and
   `Event::resolved_at` / `Event::resolved_by`.** `resolve` flips a flag without
   a new seq, so a reader following the feed by seq never saw an answer.
   `resolve_by(seq, by, now)` records who answered and when;
-  `resolutions_since(ms)` returns the timed resolutions after a cursor, oldest
-  first. `resolve` is unchanged and records neither.
+  `resolutions_since(ms)` returns the timed resolutions at or after a cursor,
+  oldest first. The cursor is inclusive: two resolutions in one millisecond can
+  straddle a read, and a strict cursor would lose the second. A reader drops
+  the seqs it already saw at its cursor's millisecond. `resolve` is unchanged
+  and records neither.
 - **`Bus::oldest_seq`**, so a reader can tell its cursor fell behind the ring.
 
 ### Changed
@@ -31,6 +43,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `resolved_by` only when set, and `origin` with `hop` only on a relayed event,
   so a local, unanswered event is byte-for-byte what it was. A snapshot written
   by 0.2 loads unchanged; a stored `hop` without an `origin` is ignored.
+- **A loaded snapshot's provenance is held to what a live event may carry.** A
+  `resolved_at` later than the load time is clamped to it, so a hostile file
+  cannot pin a reader's resolution cursor in the future. An `origin` that is not
+  `<session>/<label>` (session 1 to 48 of `a-z 0-9 -`, label 1 to 64 plain
+  characters without `/`) is dropped with its `hop`, and a `resolved_by` that
+  is empty, over 128 characters, or holds a control, bidi or zero-width
+  character is dropped. The event itself is kept.
 
 ## [0.2.1] - 2026-09-17
 
