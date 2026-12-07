@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-07
+
 ### Added
 - **Relayed events: `Bus::publish_relayed` and `Relay`, with `Event::origin`
   and `Event::hop`.** A bridge between sessions publishes an event it carried in
